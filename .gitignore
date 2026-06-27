@@ -8,3 +8,5 @@ my_export_baseline
 .vscode
 summary
 logs
+!isaacgym/src
+!isaacgym/scripts
