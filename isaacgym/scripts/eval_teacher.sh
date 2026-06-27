@@ -12,5 +12,5 @@ python -m intermimic.run \
     --cfg_train isaacgym/src/intermimic/data/cfg/train/rlg/omomo.yaml \
     --test \
     --headless \
-    --checkpoint checkpoints/smplx_teachers/sub2.pth \
+    --checkpoint checkpoints/smplx/nn/mimic.pth \
     --num_envs 1024

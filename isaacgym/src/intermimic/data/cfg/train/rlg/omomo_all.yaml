@@ -71,5 +71,5 @@ params:
     bounds_loss_coef: 10
     expert_loss_coef: 1
     enable_eps_greedy: False
-    resume_from: checkpoints/smplx_student/nn/mimic.pth
+    resume_from: ''
     save_intermediate: False

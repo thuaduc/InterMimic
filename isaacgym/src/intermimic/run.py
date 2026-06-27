@@ -211,6 +211,12 @@ def build_alg_runner(algo_observer):
     runner.model_builder.model_factory.register_builder('intermimic', lambda network, **kwargs : intermimic_models.ModelInterMimicContinuous(network))  
     runner.model_builder.network_factory.register_builder('intermimic', lambda **kwargs : intermimic_network_builder.InterMimicBuilder())
 
+    from .learning import intermimic_factored_network_builder
+    runner.model_builder.network_factory.register_builder('intermimic_factored', lambda **kwargs : intermimic_factored_network_builder.InterMimicFactoredBuilder())
+
+    from .learning import intermimic_transformer_network_builder
+    runner.model_builder.network_factory.register_builder('intermimic_transformer', lambda **kwargs : intermimic_transformer_network_builder.InterMimicTransformerBuilder())
+
     return runner
 
 def main():

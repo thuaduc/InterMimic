@@ -13,14 +13,14 @@
       <geometry>
         <mesh filename="objects/monitor/monitor.obj" scale="1.0 1.0 1.0"/>
       </geometry>
-       <material name="mat">
+      <material name="mat">
         <color rgba="0.7 0.8 0.9 1"/>
       </material>
     </visual>
     <collision>
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <geometry>
-	 	<mesh filename="objects/monitor/monitor.obj" scale="1.0 1.0 1.0"/>
+        <mesh filename="objects/monitor/monitor.obj" scale="1.0 1.0 1.0"/>
       </geometry>
     </collision>
   </link>

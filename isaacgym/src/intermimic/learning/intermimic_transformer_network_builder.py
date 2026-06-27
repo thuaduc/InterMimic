@@ -1,58 +1,114 @@
 # Copyright (c) 2018-2022, NVIDIA Corporation
 # All rights reserved.
-#
-# Redistribution and use in source and binary forms, with or without
-# modification, are permitted provided that the following conditions are met:
-#
-# 1. Redistributions of source code must retain the above copyright notice, this
-#    list of conditions and the following disclaimer.
-#
-# 2. Redistributions in binary form must reproduce the above copyright notice,
-#    this list of conditions and the following disclaimer in the documentation
-#    and/or other materials provided with the distribution.
-#
-# 3. Neither the name of the copyright holder nor the names of its
-#    contributors may be used to endorse or promote products derived from
-#    this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 from rl_games.algos_torch import network_builder
 
 import torch
 import torch.nn as nn
-import numpy as np
 
-DISC_LOGIT_INIT_SCALE = 1.0
-class PositionalEncoding(nn.Module):
-    def __init__(self, d_model, max_len=5000):
-        super(PositionalEncoding, self).__init__()
+from .intermimic_obs_gatherer import FactoredObsGatherer
 
-        pe = torch.zeros(max_len, d_model)
-        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
-        div_term = torch.exp(
-            torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model)
+
+class TransformerActorNet(nn.Module):
+    """
+    Tokenize observations into per-body-group tokens (same split as factored policy),
+    run a transformer encoder, pool tokens, and output action means.
+    """
+
+    def __init__(self, input_shape, actions_num, transformer_config=None):
+        super().__init__()
+
+        if transformer_config is None:
+            transformer_config = {}
+
+        self.gather = FactoredObsGatherer(input_shape)
+        self.obs_per_timestep = self.gather.obs_per_timestep
+        self.n_timesteps = self.gather.n_timesteps
+        self.n_tokens_per_step = len(FactoredObsGatherer.TOKEN_GROUPS)
+        self.max_tokens = self.n_tokens_per_step * self.n_timesteps
+
+        d_model = transformer_config.get('d_model', 256)
+        nhead = transformer_config.get('nhead', 8)
+        num_layers = transformer_config.get('num_layers', 4)
+        dim_feedforward = transformer_config.get('dim_feedforward', 1024)
+        dropout = transformer_config.get('dropout', 0.0)
+        token_hidden = transformer_config.get('token_hidden', 128)
+        pool = transformer_config.get('pool', 'mean')
+
+        self.d_model = d_model
+        self.pool = pool
+
+        dummy_obs = torch.zeros(1, self.obs_per_timestep)
+        token_in_dims = {}
+        for encoder_key, group_name, mirror_y in FactoredObsGatherer.TOKEN_GROUPS:
+            feat = self.gather.gather_token_features(
+                dummy_obs, encoder_key, group_name, mirror_y=mirror_y
+            )
+            token_in_dims[encoder_key] = feat.shape[-1]
+
+        self.token_encoders = nn.ModuleDict()
+        for encoder_key, in_dim in token_in_dims.items():
+            self.token_encoders[encoder_key] = nn.Sequential(
+                nn.Linear(in_dim, token_hidden),
+                nn.ReLU(),
+                nn.Linear(token_hidden, d_model),
+            )
+
+        self.time_embed = nn.Embedding(self.n_timesteps, d_model)
+        self.group_embed = nn.Embedding(self.n_tokens_per_step, d_model)
+
+        if pool == 'cls':
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation='gelu',
+            batch_first=True,
+            norm_first=True,
         )
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-        pe = pe.unsqueeze(0).permute(0, 2, 1)
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.mu = nn.Linear(d_model, actions_num)
 
-        self.pe = nn.Parameter(pe, requires_grad=False)
+    def _encode_tokens(self, obs):
+        B = obs.shape[0]
+        obs = obs.view(B, self.n_timesteps, self.obs_per_timestep)
 
-    def forward(self, x):
-        x = x + self.pe[:, : x.shape[1], : x.shape[2]]
-        return x
+        tokens = []
+        for t in range(self.n_timesteps):
+            obs_t = obs[:, t]
+            for group_idx, (encoder_key, group_name, mirror_y) in enumerate(
+                FactoredObsGatherer.TOKEN_GROUPS
+            ):
+                feat = self.gather.gather_token_features(
+                    obs_t, encoder_key, group_name, mirror_y=mirror_y
+                )
+                tok = self.token_encoders[encoder_key](feat)
+                tok = tok + self.time_embed.weight[t] + self.group_embed.weight[group_idx]
+                tokens.append(tok)
 
-class InterMimicBuilder(network_builder.A2CBuilder):
+        return torch.stack(tokens, dim=1)
+
+    def forward(self, obs):
+        tokens = self._encode_tokens(obs)
+
+        if self.pool == 'cls':
+            cls = self.cls_token.expand(obs.shape[0], -1, -1)
+            tokens = torch.cat([cls, tokens], dim=1)
+
+        encoded = self.transformer(tokens)
+
+        if self.pool == 'cls':
+            pooled = encoded[:, 0]
+        else:
+            pooled = encoded.mean(dim=1)
+
+        return self.mu(pooled)
+
+
+class InterMimicTransformerBuilder(network_builder.A2CBuilder):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         return
@@ -61,80 +117,58 @@ class InterMimicBuilder(network_builder.A2CBuilder):
         def __init__(self, params, **kwargs):
             super().__init__(params, **kwargs)
 
+            transformer_config = params.get('transformer', {})
+            input_shape = kwargs.get('input_shape')
+            actions_num = kwargs.get('actions_num')
+
+            self.transformer_actor = TransformerActorNet(
+                input_shape=input_shape,
+                actions_num=actions_num,
+                transformer_config=transformer_config,
+            )
+
             if self.is_continuous:
-                if (not self.space_config['learn_sigma']):
-                    actions_num = kwargs.get('actions_num')
+                if not self.space_config['learn_sigma']:
                     sigma_init = self.init_factory.create(**self.space_config['sigma_init'])
-                    self.sigma = nn.Parameter(torch.zeros(actions_num, requires_grad=False, dtype=torch.float32), requires_grad=False)
+                    self.sigma = nn.Parameter(
+                        torch.zeros(actions_num, requires_grad=False, dtype=torch.float32),
+                        requires_grad=False,
+                    )
                     sigma_init(self.sigma)
-            input_shape = kwargs.pop('input_shape')[0]
-            # Transformer expects 4 timesteps, so divide total observation size by 4
-            obs_per_timestep = input_shape // 4
-            ff_size = 512
-            num_channels = 256
-            num_heads = 4
-            self.MLPEmbedding = nn.Linear(obs_per_timestep, num_channels)
-            self.PositionalEmbedding = PositionalEncoding(d_model=num_channels)
-            from torch.nn import TransformerEncoderLayer
-            seqTransEncoderLayer = TransformerEncoderLayer(d_model=num_channels,
-                                                                nhead=num_heads,
-                                                                dim_feedforward=ff_size,
-                                                                dropout=0,
-                                                                activation='gelu',
-                                                                batch_first=False)
-            self.encoder = nn.TransformerEncoder(seqTransEncoderLayer, num_layers=3)
-            self.MLPEmbedding = torch.compile(self.MLPEmbedding)
-            self.PositionalEmbedding = torch.compile(self.PositionalEmbedding)
-            self.encoder = torch.compile(self.encoder)
+
             return
 
         def forward(self, obs_dict):
             obs = obs_dict['obs']
-            obs_view = obs.view(obs.shape[0], 4, -1)
             states = obs_dict.get('rnn_states', None)
 
-            actor_outputs = self.eval_actor(obs_view)
+            actor_outputs = self.eval_actor(obs)
             value = self.eval_critic(obs)
 
             output = actor_outputs + (value, states)
-
             return output
 
         def eval_actor(self, obs):
-            a_out = self.PositionalEmbedding(self.MLPEmbedding(obs))
-            a_out = a_out.permute(1, 0, 2).contiguous()
-            a_out = self.encoder(a_out)[1]
-                     
+            mu = self.transformer_actor(obs)
+
             if self.is_discrete:
-                logits = self.logits(a_out)
-                return logits
+                raise NotImplementedError("Transformer network only supports continuous actions")
 
             if self.is_multi_discrete:
-                logits = [logit(a_out) for logit in self.logits]
-                return logits
+                raise NotImplementedError("Transformer network only supports continuous actions")
 
             if self.is_continuous:
-                mu = self.mu_act(self.mu(a_out))
+                mu = self.mu_act(mu)
 
-                # if torch.any(~torch.isfinite(mu)):
-                #     raise Exception("invalid mu")
-                #     mu = torch.where(~torch.isfinite(mu), torch.zeros_like(mu), mu)
-                
                 if self.space_config['fixed_sigma']:
                     sigma = mu * 0.0 + self.sigma_act(self.sigma)
                 else:
-                    sigma = self.sigma_act(self.sigma(a_out))
-
-                # if torch.any(~torch.isfinite(sigma)):
-                #     raise Exception("invalid sigma")
-                #     sigma = torch.where(~torch.isfinite(sigma), torch.zeros_like(sigma), sigma)
+                    raise NotImplementedError("Learned sigma not yet supported for transformer network")
 
                 return mu, sigma
             return
 
         def eval_critic(self, obs):
-            # For transformer: obs is [batch, 6396], reshape to [batch, 4, 1599] and take first timestep
-            # Embed to num_channels, then pass through critic MLP
             c_out = self.critic_cnn(obs)
             c_out = c_out.contiguous().view(c_out.size(0), -1)
             c_out = self.critic_mlp(c_out)
@@ -142,5 +176,5 @@ class InterMimicBuilder(network_builder.A2CBuilder):
             return value
 
     def build(self, name, **kwargs):
-        net = InterMimicBuilder.Network(self.params, **kwargs)
+        net = InterMimicTransformerBuilder.Network(self.params, **kwargs)
         return net

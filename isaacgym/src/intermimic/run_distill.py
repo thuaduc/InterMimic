@@ -212,7 +212,11 @@ def build_alg_runner(algo_observer):
 
     # Register transformer-based network builder as an option
     from .learning import intermimic_transformer_network_builder
-    runner.model_builder.network_factory.register_builder('intermimic_transformer', lambda **kwargs : intermimic_transformer_network_builder.InterMimicBuilder())
+    runner.model_builder.network_factory.register_builder('intermimic_transformer', lambda **kwargs : intermimic_transformer_network_builder.InterMimicTransformerBuilder())
+
+    # Register factored network builder
+    from .learning import intermimic_factored_network_builder
+    runner.model_builder.network_factory.register_builder('intermimic_factored', lambda **kwargs : intermimic_factored_network_builder.InterMimicFactoredBuilder())
 
     return runner
 
